@@ -55,6 +55,7 @@ import {
   CheckCircle,
   Lightbulb,
   Flag,
+  X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import ReactMarkdown from 'react-markdown';
@@ -67,7 +68,10 @@ import SettingsDialog from '../components/layout/SettingsDialog';
 import { TodoSidebar } from '../components/TodoSidebar';
 import { ModelIndicator } from '../components/ui/ModelIndicator';
 import { useSpeechInput } from '../hooks/useSpeechInput';
+import { useAttachments } from '../hooks/useAttachments';
 import { SpeechInputButton } from '../components/ui/SpeechInputButton';
+import { AttachmentThumbnails } from '../components/ui/AttachmentThumbnails';
+import { DragOverlay } from '../components/ui/DragOverlay';
 import { PlusMenu } from '../components/landing/PlusMenu';
 
 // Debug log entry type
@@ -248,6 +252,9 @@ export default function ExecutionPage() {
     'providers' | 'voice' | 'skills' | 'connectors'
   >('providers');
   const [pendingFollowUp, setPendingFollowUp] = useState<string | null>(null);
+  const pendingAttachmentsRef = useRef<
+    import('@accomplish_ai/agent-core/common').TaskAttachment[] | undefined
+  >(undefined);
   const pendingSpeechFollowUpRef = useRef<string | null>(null);
 
   // Scroll behavior state
@@ -288,7 +295,6 @@ export default function ExecutionPage() {
         return newValue;
       });
 
-      // Auto-focus input
       setTimeout(() => {
         followUpInputRef.current?.focus();
       }, 0);
@@ -297,6 +303,16 @@ export default function ExecutionPage() {
       console.error('[Speech] Error:', error.message);
     },
   });
+
+  const attachmentInput = useAttachments();
+
+  const hasFollowUpContent = !!followUp.trim() || attachmentInput.attachments.length > 0;
+  let followUpTooltipLabel = 'Send';
+  if (isFollowUpOverLimit) {
+    followUpTooltipLabel = 'Message is too long';
+  } else if (!hasFollowUpContent) {
+    followUpTooltipLabel = 'Enter a message';
+  }
 
   // Filter debug logs based on search query
   const filteredDebugLogs = useMemo(() => {
@@ -558,40 +574,50 @@ export default function ExecutionPage() {
   }, [canFollowUp]);
 
   const handleFollowUp = async () => {
-    if (!followUp.trim() || isFollowUpOverLimit) return;
+    const hasAttachments = attachmentInput.attachments.length > 0;
+    if ((!followUp.trim() && !hasAttachments) || isFollowUpOverLimit) {
+      return;
+    }
 
-    // Check if any provider is ready before sending (skip in E2E mode)
     const isE2EMode = await accomplish.isE2EMode();
     if (!isE2EMode) {
       const settings = await accomplish.getProviderSettings();
       if (!hasAnyReadyProvider(settings)) {
-        // Store the pending message and open settings dialog
         setPendingFollowUp(followUp);
+        pendingAttachmentsRef.current = hasAttachments ? attachmentInput.attachments : undefined;
         setSettingsInitialTab('providers');
         setShowSettingsDialog(true);
         return;
       }
     }
 
-    await sendFollowUp(followUp);
+    if (hasAttachments) {
+      await sendFollowUp(followUp, attachmentInput.attachments);
+    } else {
+      await sendFollowUp(followUp);
+    }
     setFollowUp('');
+    attachmentInput.clearAttachments();
   };
 
   const handleSettingsDialogClose = (open: boolean) => {
     setShowSettingsDialog(open);
     if (!open) {
       setPendingFollowUp(null);
+      pendingAttachmentsRef.current = undefined;
       setSettingsInitialTab('providers');
     }
   };
 
   const handleApiKeySaved = async () => {
-    // Provider is now ready - close dialog and send the pending message
     setShowSettingsDialog(false);
     if (pendingFollowUp) {
-      await sendFollowUp(pendingFollowUp);
+      const atts = pendingAttachmentsRef.current;
+      pendingAttachmentsRef.current = undefined;
+      await sendFollowUp(pendingFollowUp, atts);
       setFollowUp('');
       setPendingFollowUp(null);
+      attachmentInput.clearAttachments();
     }
   };
 
@@ -1402,47 +1428,71 @@ export default function ExecutionPage() {
         {canFollowUp && (
           <div className="flex-shrink-0 border-t border-border bg-card/50 px-6 py-4">
             <div className="max-w-4xl mx-auto space-y-2">
-              {speechInput.error && (
+              {(speechInput.error || attachmentInput.error) && (
                 <Alert
                   variant="destructive"
                   className="py-2 px-3 flex items-center gap-2 [&>svg]:static [&>svg~*]:pl-0"
                 >
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription className="text-xs leading-tight">
-                    {speechInput.error.message}
-                    {speechInput.error.code === 'EMPTY_RESULT' && (
-                      <button
-                        onClick={() => speechInput.retry()}
-                        className="ml-2 underline hover:no-underline"
-                        type="button"
-                      >
-                        Retry
-                      </button>
+                    {speechInput.error ? (
+                      <>
+                        {speechInput.error.message}
+                        {speechInput.error.code === 'EMPTY_RESULT' && (
+                          <button
+                            onClick={() => speechInput.retry()}
+                            className="ml-2 underline hover:no-underline"
+                            type="button"
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {attachmentInput.error}
+                        <button
+                          onClick={() => attachmentInput.clearError()}
+                          className="ml-2 underline hover:no-underline"
+                          type="button"
+                        >
+                          Dismiss
+                        </button>
+                      </>
                     )}
                   </AlertDescription>
                 </Alert>
               )}
-              {/* Two-row layout: textarea top, toolbar bottom */}
-              <div className="rounded-xl border border-border bg-background shadow-sm transition-all duration-200 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
-                {/* Textarea area */}
+              <div
+                className={cn(
+                  'relative rounded-xl border bg-background shadow-sm transition-all duration-200 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring',
+                  attachmentInput.isDragging
+                    ? 'border-primary ring-1 ring-primary'
+                    : 'border-border',
+                )}
+                {...attachmentInput.dragHandlers}
+              >
+                <DragOverlay isDragging={attachmentInput.isDragging} />
+
                 <div className="px-4 pt-3 pb-2">
                   <textarea
                     ref={followUpInputRef}
                     value={followUp}
                     onChange={(e) => {
                       setFollowUp(e.target.value);
-                      // Auto-resize
                       e.target.style.height = 'auto';
                       e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
                     }}
                     onKeyDown={(e) => {
-                      // Ignore Enter during IME composition (Chinese/Japanese input)
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        return;
+                      }
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
                         handleFollowUp();
                       }
                     }}
+                    onPaste={attachmentInput.handlePaste}
                     placeholder={
                       currentTask.status === 'interrupted'
                         ? hasSession
@@ -1458,24 +1508,30 @@ export default function ExecutionPage() {
                     data-testid="execution-follow-up-input"
                   />
                 </div>
-                {/* Toolbar - fixed at bottom */}
                 <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-border/50">
-                  {/* Plus Menu on left */}
-                  <PlusMenu
-                    onSkillSelect={(command) => {
-                      const newValue = `${command} ${followUp}`.trim();
-                      setFollowUp(newValue);
-                      setTimeout(() => followUpInputRef.current?.focus(), 0);
-                    }}
-                    onOpenSettings={(tab) => {
-                      setSettingsInitialTab(tab);
-                      setShowSettingsDialog(true);
-                    }}
-                    disabled={isLoading || speechInput.isRecording}
-                  />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <PlusMenu
+                      onSkillSelect={(command) => {
+                        const newValue = `${command} ${followUp}`.trim();
+                        setFollowUp(newValue);
+                        setTimeout(() => followUpInputRef.current?.focus(), 0);
+                      }}
+                      onOpenSettings={(tab) => {
+                        setSettingsInitialTab(tab);
+                        setShowSettingsDialog(true);
+                      }}
+                      onAttachFiles={attachmentInput.openFilePicker}
+                      disabled={isLoading || speechInput.isRecording}
+                    />
 
-                  {/* Right side controls */}
-                  <div className="flex items-center gap-2">
+                    <AttachmentThumbnails
+                      attachments={attachmentInput.attachments}
+                      isProcessing={attachmentInput.isProcessing}
+                      onRemove={attachmentInput.removeAttachment}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
                     <ModelIndicator isRunning={false} onOpenSettings={handleOpenModelSettings} />
                     <div className="w-px h-6 bg-border flex-shrink-0" />
                     <SpeechInputButton
@@ -1498,7 +1554,7 @@ export default function ExecutionPage() {
                           aria-label="Send"
                           onClick={handleFollowUp}
                           disabled={
-                            !followUp.trim() ||
+                            !hasFollowUpContent ||
                             isLoading ||
                             speechInput.isRecording ||
                             isFollowUpOverLimit
@@ -1509,13 +1565,7 @@ export default function ExecutionPage() {
                         </button>
                       </TooltipTrigger>
                       <TooltipContent>
-                        <span>
-                          {isFollowUpOverLimit
-                            ? 'Message is too long'
-                            : !followUp.trim()
-                              ? 'Enter a message'
-                              : 'Send'}
-                        </span>
+                        <span>{followUpTooltipLabel}</span>
                       </TooltipContent>
                     </Tooltip>
                   </div>
@@ -1766,7 +1816,9 @@ const MessageBubble = memo(
   }: MessageBubbleProps) {
     const [streamComplete, setStreamComplete] = useState(!shouldStream);
     const [copied, setCopied] = useState(false);
+    const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
     const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const screenshots = message.attachments?.filter((a) => a.type === 'screenshot') ?? [];
     const isUser = message.type === 'user';
     const isTool = message.type === 'tool';
     const isSystem = message.type === 'system';
@@ -1875,12 +1927,32 @@ const MessageBubble = memo(
                     : 'bg-card border border-border',
             )}
           >
-            {/* Tool messages: show only label and loading animation */}
+            {/* Tool messages: show label, loading animation, and screenshots */}
             {isTool ? (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground font-medium">
-                {ToolIcon ? <ToolIcon className="h-4 w-4" /> : <Wrench className="h-4 w-4" />}
-                <span>{toolDisplayInfo?.label || toolName || 'Processing'}</span>
-                {isLastMessage && isRunning && <SpinningIcon className="h-3.5 w-3.5 ml-1" />}
+              <div>
+                <div className="flex items-center gap-2 text-sm text-muted-foreground font-medium">
+                  {ToolIcon ? <ToolIcon className="h-4 w-4" /> : <Wrench className="h-4 w-4" />}
+                  <span>{toolDisplayInfo?.label || toolName || 'Processing'}</span>
+                  {isLastMessage && isRunning && <SpinningIcon className="h-3.5 w-3.5 ml-1" />}
+                </div>
+                {screenshots.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {screenshots.map((att, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => setLightboxSrc(att.data)}
+                        className="block rounded-lg overflow-hidden border border-border hover:border-ring transition-colors"
+                      >
+                        <img
+                          src={att.data}
+                          alt={att.label || 'Screenshot'}
+                          className="max-h-40 max-w-[240px] object-contain"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : (
               <>
@@ -1891,14 +1963,36 @@ const MessageBubble = memo(
                   </div>
                 )}
                 {isUser ? (
-                  <p
-                    className={cn(
-                      'text-sm whitespace-pre-wrap break-words',
-                      'text-primary-foreground',
+                  <div>
+                    {message.content && (
+                      <p
+                        className={cn(
+                          'text-sm whitespace-pre-wrap break-words',
+                          'text-primary-foreground',
+                        )}
+                      >
+                        {message.content}
+                      </p>
                     )}
-                  >
-                    {message.content}
-                  </p>
+                    {screenshots.length > 0 && (
+                      <div className={cn('flex flex-wrap gap-2', message.content && 'mt-2')}>
+                        {screenshots.map((att, i) => (
+                          <button
+                            key={i}
+                            type="button"
+                            onClick={() => setLightboxSrc(att.data)}
+                            className="block rounded-lg overflow-hidden border border-primary-foreground/20 hover:border-primary-foreground/50 transition-colors"
+                          >
+                            <img
+                              src={att.data}
+                              alt={att.label || 'Attachment'}
+                              className="max-h-32 max-w-[200px] object-contain"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 ) : isAssistant && shouldStream && !streamComplete ? (
                   <StreamingText
                     text={message.content}
@@ -1973,6 +2067,38 @@ const MessageBubble = memo(
             )}
           </div>
         )}
+
+        {/* Lightbox */}
+        <AnimatePresence>
+          {lightboxSrc && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm cursor-pointer"
+              onClick={() => setLightboxSrc(null)}
+            >
+              <motion.img
+                initial={{ scale: 0.9 }}
+                animate={{ scale: 1 }}
+                exit={{ scale: 0.9 }}
+                transition={{ duration: 0.15 }}
+                src={lightboxSrc}
+                alt="Full size"
+                className="max-h-[90vh] max-w-[90vw] object-contain rounded-lg shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              />
+              <button
+                type="button"
+                onClick={() => setLightboxSrc(null)}
+                className="absolute top-4 right-4 h-8 w-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </motion.div>
     );
   },
